@@ -186,3 +186,33 @@ AI_FACTORY_CANDIDATE_UNIVERSE = [
         "role": "Engineering & Construction",
     },
 ]
+
+def get_bootstrap_candidate(
+    ticker: str,
+):
+    """
+    Return bootstrap metadata for a known AI Factory candidate.
+    """
+
+    normalized = (
+        ticker
+        .strip()
+        .upper()
+    )
+
+    for candidate in (
+        AI_FACTORY_CANDIDATE_UNIVERSE
+    ):
+
+        if (
+            candidate[
+                "ticker"
+            ]
+            .strip()
+            .upper()
+            == normalized
+        ):
+
+            return candidate
+
+    return None

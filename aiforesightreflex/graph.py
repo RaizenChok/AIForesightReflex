@@ -8,6 +8,7 @@ from langgraph.graph import (
 from .agents import (
     ai_factory_exposure_agent,
     company_ingestion_agent,
+    evidence_retrieval_agent,
     growth_forecast_agent,
     margin_analysis_agent,
     market_mapping_agent,
@@ -22,6 +23,10 @@ from .state import (
     AIForesightState,
 )
 
+
+# ============================================================
+# GRAPH
+# ============================================================
 
 workflow = StateGraph(
     AIForesightState
@@ -43,13 +48,18 @@ workflow.add_node(
 )
 
 workflow.add_node(
-    "ai_factory_exposure",
-    ai_factory_exposure_agent,
+    "margin_analysis",
+    margin_analysis_agent,
 )
 
 workflow.add_node(
-    "margin_analysis",
-    margin_analysis_agent,
+    "evidence_retrieval",
+    evidence_retrieval_agent,
+)
+
+workflow.add_node(
+    "ai_factory_exposure",
+    ai_factory_exposure_agent,
 )
 
 workflow.add_node(
@@ -84,7 +94,7 @@ workflow.add_node(
 
 
 # ============================================================
-# ENTRY POINT
+# ENTRY
 # ============================================================
 
 workflow.set_entry_point(
@@ -93,7 +103,7 @@ workflow.set_entry_point(
 
 
 # ============================================================
-# FLOW
+# PIPELINE
 # ============================================================
 
 workflow.add_edge(
@@ -101,18 +111,25 @@ workflow.add_edge(
     "company_ingestion",
 )
 
+# Margin is deterministic and only needs financial data.
 workflow.add_edge(
     "company_ingestion",
+    "margin_analysis",
+)
+
+# Research/evidence begins after deterministic financial work.
+workflow.add_edge(
+    "margin_analysis",
+    "evidence_retrieval",
+)
+
+workflow.add_edge(
+    "evidence_retrieval",
     "ai_factory_exposure",
 )
 
 workflow.add_edge(
     "ai_factory_exposure",
-    "margin_analysis",
-)
-
-workflow.add_edge(
-    "margin_analysis",
     "moat_analysis",
 )
 
@@ -151,6 +168,4 @@ workflow.add_edge(
 # COMPILE
 # ============================================================
 
-app_graph = (
-    workflow.compile()
-)
+app_graph = workflow.compile()

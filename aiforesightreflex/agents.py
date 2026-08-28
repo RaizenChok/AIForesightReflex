@@ -1,14 +1,21 @@
 # aiforesightreflex/agents.py
-
+import asyncio
 import json
 import re
 from typing import Any
+from urllib import response
 
 from .llm_config import (
-    gemini_research,
-    groq_qualitative,
-    openai_growth,
-    openai_validator,
+    ENABLE_LLM_VALIDATOR,
+    growth_llm,
+    qualitative_llm,
+    report_llm,
+    research_llm,
+    validator_llm,
+)
+
+from .universe import (
+    get_bootstrap_candidate,
 )
 
 from .scoring.tafgs import (
@@ -28,7 +35,11 @@ from .services.market_service import (
 
 from .state import AIForesightState
 
-
+from .services.evidence_service import (
+    collect_company_evidence,
+    format_evidence_for_prompt,
+)
+from aiforesightreflex import state
 # ============================================================
 # PROMPTS
 # ============================================================
@@ -99,6 +110,25 @@ Consider the company's role in:
 - data-center cooling
 - engineering and construction
 
+IMPORTANT OUTPUT RULES:
+
+Return ONLY a valid JSON object.
+
+Do not return markdown.
+Do not return a code block.
+Do not return introductory text.
+Do not return safety commentary.
+Do not include any text before or after the JSON object.
+
+Primary-source evidence:
+
+{evidence_context}
+
+Base your estimate primarily on the evidence above.
+If evidence is weak or absent, lower confidence accordingly.
+Do not claim that an estimate is company-reported unless the
+evidence explicitly states it.
+
 Return JSON only:
 
 {{
@@ -131,6 +161,7 @@ Evaluate defensibility specifically within AI Factory
 infrastructure.
 
 Consider:
+
 1. Architectural lock-in
 2. Ecosystem dominance
 3. Switching costs
@@ -138,16 +169,32 @@ Consider:
 5. Supply-chain scarcity
 6. Bottleneck position
 
-Return JSON only:
+IMPORTANT OUTPUT RULES:
+
+Return ONLY a valid JSON object.
+
+Do not return markdown.
+Do not return a code block.
+Do not return safety commentary.
+Do not return introductory text.
+Do not explain the JSON outside the JSON object.
+
+The exact JSON schema is:
 
 {{
     "score": 0,
     "narrative": "brief moat explanation"
 }}
 
-score must be an integer from 0 to 5.
-"""
+score must be an INTEGER from 0 to 5.
 
+Example valid response:
+
+{{
+    "score": 4,
+    "narrative": "The company has strong switching costs and ecosystem positioning."
+}}
+"""
 
 GROWTH_PROMPT = """
 You are the Growth Forecast Agent for AIForesight.
@@ -193,6 +240,29 @@ Focus on the next three years and consider:
 - construction capacity
 
 Do not forecast the stock price.
+
+IMPORTANT OUTPUT RULES:
+
+Return ONLY a valid JSON object.
+
+Do not return markdown.
+Do not return a code block.
+Do not return introductory text.
+Do not return safety commentary.
+Do not include any text before or after the JSON object.
+
+Research evidence:
+
+{evidence_context}
+
+Use this evidence when evaluating:
+- backlog
+- hyperscaler demand
+- AI infrastructure orders
+- product cycles
+- capacity expansion
+- power/cooling demand
+- construction demand
 
 Return JSON only:
 
@@ -245,6 +315,28 @@ Evaluate:
 - supply-chain risk
 - technology transition risk
 - capacity constraints
+
+IMPORTANT OUTPUT RULES:
+
+Return ONLY a valid JSON object.
+
+Do not return markdown.
+Do not return a code block.
+Do not return introductory text.
+Do not return safety commentary.
+Do not include any text before or after the JSON object.
+
+Evidence:
+
+{evidence_context}
+
+Use this evidence when determining:
+- customer concentration
+- cyclicality
+- execution risk
+- competition
+- supply constraints
+- technology transition risk
 
 Return JSON only:
 
@@ -419,26 +511,169 @@ def _response_text(
 def _extract_json(
     response: Any,
 ) -> dict[str, Any]:
+    """
+    Extract JSON from responses produced by different providers.
 
-    text = (
-        _response_text(
-            response
-        )
-        .strip()
+    Supports:
+    - direct dict content
+    - plain JSON
+    - markdown JSON blocks
+    - JSON surrounded by commentary
+    - LangChain multi-block response content
+
+    Raises ValueError if valid JSON cannot be found.
+    """
+
+    # ========================================================
+    # GET RAW CONTENT
+    # ========================================================
+
+    content = getattr(
+        response,
+        "content",
+        response,
     )
 
+    # --------------------------------------------------------
+    # PROVIDER ALREADY RETURNED A DICTIONARY
+    # --------------------------------------------------------
+
+    if isinstance(
+        content,
+        dict,
+    ):
+
+        return content
+
+    # --------------------------------------------------------
+    # MULTI-BLOCK LANGCHAIN CONTENT
+    # --------------------------------------------------------
+
+    if isinstance(
+        content,
+        list,
+    ):
+
+        text_parts: list[str] = []
+
+        for block in content:
+
+            if isinstance(
+                block,
+                dict,
+            ):
+
+                # Some providers may return an already
+                # structured JSON object.
+                possible_json = block.get(
+                    "json"
+                )
+
+                if isinstance(
+                    possible_json,
+                    dict,
+                ):
+
+                    return possible_json
+
+                text = block.get(
+                    "text"
+                )
+
+                if text:
+
+                    text_parts.append(
+                        str(text)
+                    )
+
+            else:
+
+                text = getattr(
+                    block,
+                    "text",
+                    None,
+                )
+
+                if text:
+
+                    text_parts.append(
+                        str(text)
+                    )
+
+        text = "\n".join(
+            text_parts
+        ).strip()
+
+    else:
+
+        text = str(
+            content
+        ).strip()
+
+    # ========================================================
+    # EMPTY RESPONSE
+    # ========================================================
+
+    if not text:
+
+        raise ValueError(
+            "Model returned an empty response."
+        )
+
+    # ========================================================
+    # REMOVE MARKDOWN CODE FENCES
+    # ========================================================
+
     text = re.sub(
-        r"^```(?:json)?",
+        r"```json\s*",
         "",
         text,
         flags=re.IGNORECASE,
     )
 
     text = re.sub(
-        r"```$",
+        r"```\s*",
         "",
         text,
     )
+
+    # ========================================================
+    # REMOVE COMMON THINKING TAGS FROM LOCAL MODELS
+    # ========================================================
+
+    text = re.sub(
+        r"<think>.*?</think>",
+        "",
+        text,
+        flags=(
+            re.IGNORECASE
+            | re.DOTALL
+        ),
+    ).strip()
+
+    # ========================================================
+    # FIRST TRY: ENTIRE RESPONSE IS JSON
+    # ========================================================
+
+    try:
+
+        parsed = json.loads(
+            text
+        )
+
+        if isinstance(
+            parsed,
+            dict,
+        ):
+
+            return parsed
+
+    except json.JSONDecodeError:
+        pass
+
+    # ========================================================
+    # SECOND TRY: FIND JSON OBJECT INSIDE RESPONSE
+    # ========================================================
 
     start = text.find(
         "{"
@@ -449,18 +684,43 @@ def _extract_json(
     )
 
     if (
-        start == -1
-        or end == -1
+        start != -1
+        and end != -1
+        and end > start
     ):
-        raise ValueError(
-            "Model did not return JSON: "
-            f"{text}"
-        )
 
-    return json.loads(
-        text[
+        json_text = text[
             start:end + 1
         ]
+
+        try:
+
+            parsed = json.loads(
+                json_text
+            )
+
+            if isinstance(
+                parsed,
+                dict,
+            ):
+
+                return parsed
+
+        except json.JSONDecodeError as exc:
+
+            raise ValueError(
+                "Model returned JSON-like content "
+                "but it was invalid JSON. "
+                f"Response: {text[:500]}"
+            ) from exc
+
+    # ========================================================
+    # NO JSON FOUND
+    # ========================================================
+
+    raise ValueError(
+        "Model did not return JSON: "
+        f"{text[:500]}"
     )
 
 
@@ -576,134 +836,319 @@ async def company_ingestion_agent(
     state: AIForesightState,
 ) -> dict[str, Any]:
 
-    ticker = state[
-        "company_ticker"
-    ]
+    ticker = (
+        state[
+            "company_ticker"
+        ]
+        .strip()
+        .upper()
+    )
 
-    financials = (
-        get_company_financials(
+    # --------------------------------------------------------
+    # FINANCIAL DATA
+    # --------------------------------------------------------
+
+    try:
+
+        financials = (
+            await asyncio.to_thread(
+                get_company_financials,
+                ticker,
+            )
+        )
+
+    except Exception as exc:
+
+        return {
+
+            "validation_status":
+                "FAIL",
+
+            "validation_feedback":
+                str(exc),
+
+            "logs": [
+                "[Company Ingestion Agent] "
+                f"Financial retrieval failed "
+                f"for {ticker}: {exc}"
+            ],
+        }
+
+    # --------------------------------------------------------
+    # CHECK BOOTSTRAP UNIVERSE FIRST
+    # --------------------------------------------------------
+
+    bootstrap_candidate = (
+        get_bootstrap_candidate(
             ticker
         )
     )
 
-    prompt = (
-        COMPANY_CLASSIFICATION_PROMPT
-        .format(
-            company_name=financials[
-                "company_name"
-            ],
+    if (
+        bootstrap_candidate
+        is not None
+    ):
 
-            ticker=ticker,
-
-            industry=financials[
-                "industry"
-            ],
-
-            sector=financials[
-                "sector"
-            ],
-
-            business_summary=financials[
-                "business_summary"
-            ],
+        infrastructure_role = str(
+            bootstrap_candidate[
+                "role"
+            ]
         )
-    )
 
-    response = (
-        await gemini_research
-        .ainvoke(
-            prompt
+        role_source = (
+            "bootstrap taxonomy"
         )
-    )
 
-    role = _normalize_role(
-        _response_text(
-            response
+    else:
+
+        # ----------------------------------------------------
+        # MANUALLY ENTERED / UNKNOWN TICKER
+        # ----------------------------------------------------
+
+        prompt = (
+            COMPANY_CLASSIFICATION_PROMPT
+            .format(
+
+                company_name=financials.get(
+                    "company_name",
+                    ticker,
+                ),
+
+                ticker=ticker,
+
+                industry=financials.get(
+                    "industry",
+                    "",
+                ),
+
+                sector=financials.get(
+                    "sector",
+                    "",
+                ),
+
+                business_summary=financials.get(
+                    "business_summary",
+                    "",
+                ),
+            )
         )
-    )
+
+        classification_response = (
+            await research_llm
+            .ainvoke(
+                prompt
+            )
+        )
+
+        infrastructure_role = (
+            _normalize_role(
+                _response_text(
+                    classification_response
+                )
+            )
+        )
+
+        role_source = (
+            "research LLM"
+        )
 
     return {
 
         "company_name":
-            financials[
-                "company_name"
-            ],
+            financials.get(
+                "company_name",
+                ticker,
+            ),
 
         "exchange":
-            financials[
-                "exchange"
-            ],
+            financials.get(
+                "exchange",
+                "",
+            ),
 
         "country":
-            financials[
-                "country"
-            ],
+            financials.get(
+                "country",
+                "",
+            ),
 
         "industry":
-            financials[
-                "industry"
-            ],
+            financials.get(
+                "industry",
+                "",
+            ),
 
         "sector":
-            financials[
-                "sector"
-            ],
+            financials.get(
+                "sector",
+                "",
+            ),
 
         "business_summary":
-            financials[
-                "business_summary"
-            ],
+            financials.get(
+                "business_summary",
+                "",
+            ),
 
         "infrastructure_role":
-            role,
+            infrastructure_role,
 
         "revenue":
-            financials[
-                "revenue"
-            ],
+            financials.get(
+                "revenue",
+                0.0,
+            ),
 
         "operating_income":
-            financials[
-                "operating_income"
-            ],
+            financials.get(
+                "operating_income",
+                0.0,
+            ),
 
         "operating_margin":
-            financials[
-                "operating_margin"
-            ],
+            financials.get(
+                "operating_margin",
+                0.0,
+            ),
 
         "revenue_growth":
-            financials[
-                "revenue_growth"
-            ],
+            financials.get(
+                "revenue_growth",
+                0.0,
+            ),
 
         "earnings_growth":
-            financials[
-                "earnings_growth"
-            ],
+            financials.get(
+                "earnings_growth",
+                0.0,
+            ),
 
         "recent_news_titles":
-            financials[
-                "recent_news_titles"
-            ],
+            financials.get(
+                "recent_news_titles",
+                [],
+            ),
 
         "logs": [
             "[Company Ingestion Agent] "
-            f"{financials['company_name']} "
-            f"classified as {role}."
+            f"{financials.get('company_name', ticker)} "
+            f"({ticker}) → "
+            f"{infrastructure_role} "
+            f"[{role_source}]."
         ],
     }
 
 
 # ============================================================
-# 3. AI FACTORY EXPOSURE RESEARCH
+# EVIDENCE RETRIEVAL AGENT
+# ============================================================
+
+async def evidence_retrieval_agent(
+    state: AIForesightState,
+) -> dict[str, Any]:
+
+    ticker = state[
+        "company_ticker"
+    ]
+
+    company_name = state.get(
+        "company_name",
+        ticker,
+    )
+
+    role = state.get(
+        "infrastructure_role",
+        "",
+    )
+
+    existing_evidence = list(
+        state.get(
+            "evidence",
+            [],
+        )
+    )
+
+    try:
+
+        source_evidence = (
+            await asyncio.to_thread(
+                collect_company_evidence,
+                ticker,
+                company_name,
+                role,
+            )
+        )
+
+    except Exception as exc:
+
+        # IMPORTANT:
+        # Evidence failure does not abort research.
+        return {
+
+            "evidence":
+                existing_evidence,
+
+            "source_count":
+                0,
+
+            "logs": [
+                "[Evidence Retrieval Agent] "
+                f"WARNING: evidence unavailable "
+                f"for {ticker}: {exc}. "
+                "Continuing research with "
+                "available company data."
+            ],
+        }
+
+    existing_evidence.extend(
+        source_evidence
+    )
+
+    source_count = sum(
+        1
+        for item in source_evidence
+        if (
+            item.get("type")
+            == "source_evidence"
+        )
+    )
+
+    return {
+
+        "evidence":
+            existing_evidence,
+
+        "source_count":
+            source_count,
+
+        "logs": [
+            "[Evidence Retrieval Agent] "
+            f"{ticker}: collected "
+            f"{source_count} sources."
+        ],
+    }
+
+# ============================================================
+# 4. AI FACTORY EXPOSURE RESEARCH
 # ============================================================
 
 async def ai_factory_exposure_agent(
     state: AIForesightState,
 ) -> dict[str, Any]:
 
+    evidence_context = (
+    format_evidence_for_prompt(
+        state.get(
+            "evidence",
+            [],
+        )
+    )
+)
+
     prompt = EXPOSURE_PROMPT.format(
+        
+
+    evidence_context=evidence_context,
 
         company_name=state.get(
             "company_name",
@@ -730,12 +1175,13 @@ async def ai_factory_exposure_agent(
         ),
     )
 
-    response = (
-        await gemini_research
-        .ainvoke(
-            prompt
-        )
+    response, data, provider = (
+    await research_llm
+    .ainvoke_json(
+        prompt,
+        _extract_json,
     )
+)
 
     data = _extract_json(
         response
@@ -810,12 +1256,12 @@ async def ai_factory_exposure_agent(
             evidence,
 
         "logs": [
-            "[AI Factory Exposure] "
-            f"Estimated exposure: "
-            f"{exposure:.1f}% "
-            f"(confidence "
-            f"{confidence:.2f})."
-        ],
+    "[AI Factory Exposure Agent] "
+    f"Estimated exposure: "
+    f"{exposure:.1f}% "
+    f"(confidence {confidence:.2f}) "
+    f"[provider: {provider}]."
+],
     }
 
 
@@ -885,17 +1331,17 @@ async def moat_analysis_agent(
         ),
     )
 
-    response = (
-        await groq_qualitative
-        .ainvoke(
-            prompt
-        )
+    response, data, provider = (
+    await qualitative_llm
+    .ainvoke_json(
+        prompt,
+        _extract_json,
     )
+)
 
     data = _extract_json(
-        response
-    )
-
+         response
+)
     score = int(
         round(
             _clamp(
@@ -918,17 +1364,18 @@ async def moat_analysis_agent(
 
     return {
 
-        "moat_score":
-            score,
+    "moat_score":
+        score,
 
-        "moat_narrative":
-            narrative,
+    "moat_narrative":
+        narrative,
 
-        "logs": [
-            "[Moat Analysis Agent] "
-            f"Moat score: {score}/5."
-        ],
-    }
+    "logs": [
+        "[Moat Analysis Agent] "
+        f"Moat score: {score}/5 "
+        f"[provider: {provider}]."
+    ],
+}
 
 
 # ============================================================
@@ -938,6 +1385,15 @@ async def moat_analysis_agent(
 async def growth_forecast_agent(
     state: AIForesightState,
 ) -> dict[str, Any]:
+    
+    evidence_context = (
+    format_evidence_for_prompt(
+        state.get(
+            "evidence",
+            [],
+        )
+    )
+)
 
     recent_news = (
         state.get(
@@ -947,6 +1403,8 @@ async def growth_forecast_agent(
     )
 
     prompt = GROWTH_PROMPT.format(
+
+        evidence_context=evidence_context,
 
         company_name=state.get(
             "company_name",
@@ -992,12 +1450,13 @@ async def growth_forecast_agent(
         ),
     )
 
-    response = (
-        await openai_growth
-        .ainvoke(
-            prompt
-        )
+    response, data, provider = (
+    await growth_llm
+    .ainvoke_json(
+        prompt,
+        _extract_json,
     )
+)
 
     data = _extract_json(
         response
@@ -1058,11 +1517,12 @@ async def growth_forecast_agent(
         "growth_catalysts":
             catalysts,
 
-        "logs": [
-            "[Growth Forecast Agent] "
-            f"3-year AI-driven CAGR: "
-            f"{forecast_cagr:.1f}%."
-        ],
+       "logs": [
+    "[Growth Forecast Agent] "
+    f"3-year AI-driven CAGR: "
+    f"{forecast_cagr:.1f}% "
+    f"[provider: {provider}]."
+],
     }
 
 
@@ -1074,7 +1534,18 @@ async def risk_adjustment_agent(
     state: AIForesightState,
 ) -> dict[str, Any]:
 
+    evidence_context = (
+    format_evidence_for_prompt(
+        state.get(
+            "evidence",
+            [],
+        )
+    )
+)
+
     prompt = RISK_PROMPT.format(
+        
+    evidence_context=evidence_context,
 
         company_name=state.get(
             "company_name",
@@ -1116,12 +1587,14 @@ async def risk_adjustment_agent(
         ),
     )
 
-    response = (
-        await groq_qualitative
-        .ainvoke(
-            prompt
-        )
+    response, data, provider = (
+    await qualitative_llm
+    .ainvoke_json(
+        prompt,
+        _extract_json,
     )
+)
+
 
     data = _extract_json(
         response
@@ -1185,11 +1658,11 @@ async def risk_adjustment_agent(
             risk_factors,
 
         "logs": [
-            "[Risk Adjustment Agent] "
-            f"Risk: {level}; "
-            f"multiplier: "
-            f"{adjustment:.2f}."
-        ],
+    "[Risk Adjustment Agent] "
+    f"Risk: {level}; "
+    f"multiplier: {adjustment:.2f} "
+    f"[provider: {provider}]."
+],
     }
 
 
@@ -1402,6 +1875,23 @@ async def validation_agent(
             ],
         }
 
+    if not ENABLE_LLM_VALIDATOR:
+
+        return {
+
+        "validation_status":
+            "PASS",
+
+        "validation_feedback":
+            "Deterministic validation passed.",
+
+        "logs": [
+            "[Validator] "
+            "Deterministic validation passed. "
+            "LLM cross-check disabled to conserve quota."
+        ],
+        }
+
     # --------------------------------------------------------
     # LLM CROSS-CHECK
     # --------------------------------------------------------
@@ -1445,7 +1935,7 @@ async def validation_agent(
     try:
 
         response = (
-            await openai_validator
+            await validator_llm
             .ainvoke(
                 prompt
             )
@@ -1607,11 +2097,11 @@ async def report_agent(
     try:
 
         response = (
-            await groq_qualitative
-            .ainvoke(
-                prompt
-            )
-        )
+    await report_llm
+    .ainvoke(
+        prompt
+    )
+)
 
         report = _response_text(
             response

@@ -101,6 +101,8 @@ class AIForesightState(TypedDict):
         list[dict[str, Any]]
     ]
 
+    source_count: NotRequired[int]
+
     # ========================================================
     # REPORT
     # ========================================================
