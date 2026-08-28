@@ -87,6 +87,8 @@ class CompanyResearch(SQLModel, table=True):
     # --------------------------------------------
 
     tafgs_score: float = 0.0
+    
+    risk_adjusted_tafgs_score: float = 0.0
 
     rank: Optional[int] = None
 

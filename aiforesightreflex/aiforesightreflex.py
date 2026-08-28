@@ -10,6 +10,7 @@ from .graph import app_graph
 from .models import CompanyResearch
 from .state import AIForesightState
 from .universe import AI_FACTORY_CANDIDATE_UNIVERSE
+from .services.bootstrap_service import bootstrap_company_universe
 
 
 # ============================================================
@@ -360,6 +361,28 @@ class DashboardState(rx.State):
             .upper()
         )
 
+
+    def initialize_dashboard(
+        self,
+    ) -> None:
+        """
+        Ensure the initial company universe exists and load
+        the dashboard immediately.
+        """
+
+        inserted = (
+            bootstrap_company_universe()
+        )
+
+        self.load_rankings()
+
+        if inserted > 0:
+
+            self.logs = [
+                f"Initialized {inserted} "
+                "AI Factory candidate companies."
+            ]
+
     # --------------------------------------------------------
     # LOAD TOP 20
     # --------------------------------------------------------
@@ -367,9 +390,6 @@ class DashboardState(rx.State):
     def load_rankings(
         self,
     ) -> None:
-        """
-        Load the 20 highest scoring completed companies.
-        """
 
         with rx.session() as session:
 
@@ -377,15 +397,13 @@ class DashboardState(rx.State):
                 select(
                     CompanyResearch
                 )
-                .where(
-                    CompanyResearch
-                    .research_status
-                    == "complete"
-                )
                 .order_by(
                     CompanyResearch
                     .tafgs_score
-                    .desc()
+                    .desc(),
+                    CompanyResearch
+                    .ticker
+                    .asc(),
                 )
                 .limit(20)
             )
@@ -529,20 +547,17 @@ class DashboardState(rx.State):
     # --------------------------------------------------------
 
     async def reinitialize(
-        self,
-    ):
+    self,
+):
         """
-        Re-run research for the entire initial
-        AI Factory candidate universe.
+        Refresh every bootstrap company sequentially.
 
-        Existing rows are updated.
-        New rows are inserted.
-
-        Records are NOT deleted.
+        The ranking table is refreshed after EACH company,
+        allowing the user to watch the research results
+        populate progressively.
         """
 
         if self.is_reinitializing:
-
             return
 
         self.is_reinitializing = True
@@ -555,14 +570,18 @@ class DashboardState(rx.State):
 
         self.logs = [
             "Starting AI Factory universe "
-            "reinitialization..."
+            "research refresh..."
         ]
 
         yield
 
-        for ticker in (
+        for candidate in (
             AI_FACTORY_CANDIDATE_UNIVERSE
         ):
+
+            ticker = candidate[
+                "ticker"
+            ]
 
             self.logs.append(
                 f"Researching {ticker}..."
@@ -578,13 +597,10 @@ class DashboardState(rx.State):
 
             try:
 
-                final_state = (
-                    await app_graph.ainvoke(
-                        initial_state
-                    )
+                final_state = await app_graph.ainvoke(
+                    initial_state
                 )
 
-                # Ensure ticker is always preserved.
                 final_state[
                     "company_ticker"
                 ] = ticker
@@ -594,7 +610,7 @@ class DashboardState(rx.State):
                 )
 
                 self.logs.append(
-                    f"✓ {ticker} refreshed."
+                    f"✓ {ticker} research updated."
                 )
 
             except Exception as exc:
@@ -605,15 +621,23 @@ class DashboardState(rx.State):
                     f"{exc}"
                 )
 
+            # ----------------------------------------------------
+            # UPDATE PROGRESS
+            # ----------------------------------------------------
+
             self.refresh_progress += 1
+
+            # ----------------------------------------------------
+            # IMPORTANT:
+            # Refresh ranking after EACH company.
+            # ----------------------------------------------------
+
+            self.load_rankings()
 
             yield
 
-        # Reload rankings after all candidates finish.
-        self.load_rankings()
-
         self.logs.append(
-            "Reinitialization complete."
+            "AI Factory universe refresh complete."
         )
 
         self.is_reinitializing = False
@@ -848,6 +872,10 @@ def ranking_table() -> rx.Component:
                     ),
 
                     rx.table.column_header_cell(
+                        "Status"
+                ),
+
+                    rx.table.column_header_cell(
                         "TAFGS"
                     ),
                 )
@@ -978,6 +1006,14 @@ def ranking_table() -> rx.Component:
                                 )
                             ),
 
+                            rx.table.cell(
+                                rx.badge(
+                                    company
+                                    .research_status,
+                                    variant="soft",
+                                )
+                            ),
+
                             # -----------------------------
                             # TAFGS
                             # -----------------------------
@@ -1079,6 +1115,7 @@ app = rx.App()
 app.add_page(
     index,
     on_load=(
-        DashboardState.load_rankings
+        DashboardState
+        .initialize_dashboard
     ),
 )
