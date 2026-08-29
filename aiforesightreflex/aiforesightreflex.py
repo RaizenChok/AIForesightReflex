@@ -4,12 +4,19 @@ from datetime import datetime, timezone
 from typing import Any
 
 import reflex as rx
-from sqlmodel import select
+from sqlmodel import (
+    delete,
+    select,
+)
 
 from .graph import app_graph
-from .models import CompanyResearch
+from .models import (
+    CompanyResearch,
+    ResearchEvidence,
+)  
 from .state import AIForesightState
 from .universe import AI_FACTORY_CANDIDATE_UNIVERSE
+from .services.bootstrap_service import bootstrap_company_universe
 
 
 # ============================================================
@@ -52,6 +59,7 @@ def save_research_result(
             existing = CompanyResearch(
                 ticker=ticker,
             )
+            
 
         # ----------------------------------------------------
         # COMPANY INFORMATION
@@ -259,21 +267,191 @@ def save_research_result(
             or 0.0
         )
 
+        existing.risk_adjusted_tafgs_score = float(
+            result.get(
+             "risk_adjusted_tafgs_score",
+                existing.risk_adjusted_tafgs_score,
+            )
+             or 0.0
+        )
+
         # ----------------------------------------------------
         # STATUS / TIMESTAMP
         # ----------------------------------------------------
 
-        existing.research_status = "complete"
+        role = result.get(
+            "infrastructure_role",
+            existing.primary_infrastructure_role,
+        )
 
-        existing.updated_at = (
-            datetime.now(
-                timezone.utc
+        validation_status = result.get(
+            "validation_status",
+            "",
+        )
+
+        if role == "Not Eligible":
+            existing.research_status = "not_eligible"
+        elif validation_status == "PASS":
+            existing.research_status = "complete"
+        else:
+            existing.research_status = "needs_review"
+
+        existing.updated_at = datetime.now(timezone.utc)
+
+        confidence_values = []
+
+        exposure_confidence = result.get(
+            "exposure_confidence"
+        )
+        if exposure_confidence is not None:
+            confidence_values.append(float(exposure_confidence))
+
+        growth_confidence = result.get(
+            "growth_confidence"
+        )
+        if growth_confidence is not None:
+            confidence_values.append(float(growth_confidence))
+
+        if confidence_values:
+            existing.confidence = round(
+                sum(confidence_values) / len(confidence_values),
+                2,
+            )
+
+        session.add(existing)
+        session.commit()
+
+
+def save_research_evidence(
+    ticker: str,
+    evidence: list[dict[str, Any]],
+) -> None:
+    """
+    Replace stored evidence for a company's latest research run.
+    """
+
+    ticker = ticker.strip().upper()
+
+    if not ticker:
+        return
+
+    with rx.session() as session:
+        session.exec(
+            delete(ResearchEvidence).where(
+                ResearchEvidence.ticker == ticker
             )
         )
 
-        session.add(
-            existing
-        )
+        for item in evidence:
+
+            if (
+                item.get("type")
+                != "source_evidence"
+            ):
+                continue
+
+            record = ResearchEvidence(
+
+                ticker=ticker,
+
+                agent_name=str(
+                    item.get(
+                        "agent",
+                        "evidence_retrieval",
+                    )
+                ),
+
+                source_type=str(
+                    item.get(
+                        "source_type",
+                        "",
+                    )
+                ),
+
+                source_title=str(
+                    item.get(
+                        "source_title",
+                        "",
+                    )
+                ),
+
+                source_url=str(
+                    item.get(
+                        "source_url",
+                        "",
+                    )
+                ),
+
+                source_date=str(
+                    item.get(
+                        "source_date",
+                        "",
+                    )
+                ),
+
+                excerpt=str(
+                    item.get(
+                        "excerpt",
+                        "",
+                    )
+                ),
+
+                confidence=float(
+                    item.get(
+                        "confidence",
+                        1.0,
+                    )
+                ),
+            )
+
+            session.add(
+                record
+            )
+
+        session.commit()
+
+def recompute_ranks() -> None:
+    """
+    Rank eligible companies by risk-adjusted TAFGS.
+    """
+
+    with rx.session() as session:
+
+        companies = session.exec(
+
+            select(
+                CompanyResearch
+            )
+            .where(
+                CompanyResearch
+                .primary_infrastructure_role
+                != "Not Eligible"
+            )
+            .order_by(
+                CompanyResearch
+                .risk_adjusted_tafgs_score
+                .desc(),
+
+                CompanyResearch
+                .tafgs_score
+                .desc(),
+
+                CompanyResearch
+                .ticker
+                .asc(),
+            )
+        ).all()
+
+        for position, company in enumerate(
+            companies,
+            start=1,
+        ):
+
+            company.rank = position
+
+            session.add(
+                company
+            )
 
         session.commit()
 
@@ -360,42 +538,67 @@ class DashboardState(rx.State):
             .upper()
         )
 
+
+    def initialize_dashboard(
+        self,
+    ) -> None:
+        """
+        Ensure the initial company universe exists and load
+        the dashboard immediately.
+        """
+
+        inserted = (
+            bootstrap_company_universe()
+        )
+
+        self.load_rankings()
+
+        if inserted > 0:
+
+            self.logs = [
+                f"Initialized {inserted} "
+                "AI Factory candidate companies."
+            ]
+
     # --------------------------------------------------------
     # LOAD TOP 20
     # --------------------------------------------------------
 
     def load_rankings(
-        self,
-    ) -> None:
-        """
-        Load the 20 highest scoring completed companies.
-        """
+    self,
+) -> None:
 
-        with rx.session() as session:
+     with rx.session() as session:
 
-            query = (
+        self.top_companies = (
+            session.exec(
+
                 select(
                     CompanyResearch
                 )
                 .where(
                     CompanyResearch
-                    .research_status
-                    == "complete"
+                    .primary_infrastructure_role
+                    != "Not Eligible"
                 )
                 .order_by(
                     CompanyResearch
+                    .risk_adjusted_tafgs_score
+                    .desc(),
+
+                    CompanyResearch
                     .tafgs_score
-                    .desc()
+                    .desc(),
+
+                    CompanyResearch
+                    .ticker
+                    .asc(),
                 )
                 .limit(20)
-            )
 
-            self.top_companies = (
-                session.exec(
-                    query
-                )
-                .all()
             )
+            .all()
+        )
 
     # --------------------------------------------------------
     # RUN RESEARCH FOR ONE COMPANY
@@ -499,15 +702,20 @@ class DashboardState(rx.State):
                 final_state
             )
 
-            self.logs.append(
-                "Research saved to database."
-            )
+            save_research_evidence(
+            ticker,
+            final_state.get(
+              "evidence",
+             [],
+            ),
+        )
 
-            # Refresh Top 20 immediately.
+            recompute_ranks()
+
             self.load_rankings()
 
             self.logs.append(
-                f"Research completed for {ticker}."
+                f"✓ {ticker} research updated."
             )
 
         except Exception as exc:
@@ -529,20 +737,17 @@ class DashboardState(rx.State):
     # --------------------------------------------------------
 
     async def reinitialize(
-        self,
-    ):
+    self,
+):
         """
-        Re-run research for the entire initial
-        AI Factory candidate universe.
+        Refresh every bootstrap company sequentially.
 
-        Existing rows are updated.
-        New rows are inserted.
-
-        Records are NOT deleted.
+        The ranking table is refreshed after EACH company,
+        allowing the user to watch the research results
+        populate progressively.
         """
 
         if self.is_reinitializing:
-
             return
 
         self.is_reinitializing = True
@@ -555,14 +760,18 @@ class DashboardState(rx.State):
 
         self.logs = [
             "Starting AI Factory universe "
-            "reinitialization..."
+            "research refresh..."
         ]
 
         yield
 
-        for ticker in (
+        for candidate in (
             AI_FACTORY_CANDIDATE_UNIVERSE
         ):
+
+            ticker = candidate[
+                "ticker"
+            ]
 
             self.logs.append(
                 f"Researching {ticker}..."
@@ -578,13 +787,10 @@ class DashboardState(rx.State):
 
             try:
 
-                final_state = (
-                    await app_graph.ainvoke(
-                        initial_state
-                    )
+                final_state = await app_graph.ainvoke(
+                    initial_state
                 )
 
-                # Ensure ticker is always preserved.
                 final_state[
                     "company_ticker"
                 ] = ticker
@@ -593,8 +799,16 @@ class DashboardState(rx.State):
                     final_state
                 )
 
+                save_research_evidence(
+                ticker,
+                final_state.get(
+                "evidence",
+        [],
+    ),
+)
+
                 self.logs.append(
-                    f"✓ {ticker} refreshed."
+                    f"✓ {ticker} research updated."
                 )
 
             except Exception as exc:
@@ -605,15 +819,23 @@ class DashboardState(rx.State):
                     f"{exc}"
                 )
 
+            # ----------------------------------------------------
+            # UPDATE PROGRESS
+            # ----------------------------------------------------
+
             self.refresh_progress += 1
+
+            # ----------------------------------------------------
+            # IMPORTANT:
+            # Refresh ranking after EACH company.
+            # ----------------------------------------------------
+
+            self.load_rankings()
 
             yield
 
-        # Reload rankings after all candidates finish.
-        self.load_rankings()
-
         self.logs.append(
-            "Reinitialization complete."
+            "AI Factory universe refresh complete."
         )
 
         self.is_reinitializing = False
@@ -848,7 +1070,14 @@ def ranking_table() -> rx.Component:
                     ),
 
                     rx.table.column_header_cell(
+                        "Status"
+                    ),
+
+                    rx.table.column_header_cell(
                         "TAFGS"
+                    ),
+                    rx.table.column_header_cell(
+                        "Adjusted Score"
                     ),
                 )
             ),
@@ -978,6 +1207,14 @@ def ranking_table() -> rx.Component:
                                 )
                             ),
 
+                            rx.table.cell(
+                                rx.badge(
+                                    company
+                                    .research_status,
+                                    variant="soft",
+                                )
+                            ),
+
                             # -----------------------------
                             # TAFGS
                             # -----------------------------
@@ -988,6 +1225,17 @@ def ranking_table() -> rx.Component:
                                     company
                                     .tafgs_score
                                 )
+                            ),
+
+                            # -----------------------------
+                            # RISK ADJUSTMENT
+                            # -----------------------------
+
+                            rx.table.cell(
+                                 rx.text(
+                                    company
+                                 .risk_adjusted_tafgs_score
+                                 )
                             ),
                         ),
                 )
@@ -1079,6 +1327,7 @@ app = rx.App()
 app.add_page(
     index,
     on_load=(
-        DashboardState.load_rankings
+        DashboardState
+        .initialize_dashboard
     ),
 )

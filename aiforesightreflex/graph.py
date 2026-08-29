@@ -1,39 +1,42 @@
+# aiforesightreflex/graph.py
+
 from langgraph.graph import (
     END,
     StateGraph,
 )
 
 from .agents import (
-    market_mapping_agent,
+    ai_factory_exposure_agent,
     company_ingestion_agent,
+    evidence_retrieval_agent,
+    growth_forecast_agent,
     margin_analysis_agent,
+    market_mapping_agent,
     moat_analysis_agent,
+    ranking_agent,
+    report_agent,
+    risk_adjustment_agent,
     validation_agent,
 )
 
-from .state import AIForesightState
+from .state import (
+    AIForesightState,
+)
 
 
-def route_after_validation(
-    state: AIForesightState,
-) -> str:
-
-    if (
-        state.get(
-            "validation_status"
-        )
-        == "PASS"
-    ):
-        return "complete"
-
-    return "retry_moat"
-
+# ============================================================
+# GRAPH
+# ============================================================
 
 workflow = StateGraph(
     AIForesightState
 )
 
 
+# ============================================================
+# NODES
+# ============================================================
+
 workflow.add_node(
     "market_mapping",
     market_mapping_agent,
@@ -50,8 +53,33 @@ workflow.add_node(
 )
 
 workflow.add_node(
+    "evidence_retrieval",
+    evidence_retrieval_agent,
+)
+
+workflow.add_node(
+    "ai_factory_exposure",
+    ai_factory_exposure_agent,
+)
+
+workflow.add_node(
     "moat_analysis",
     moat_analysis_agent,
+)
+
+workflow.add_node(
+    "growth_forecast",
+    growth_forecast_agent,
+)
+
+workflow.add_node(
+    "risk_adjustment",
+    risk_adjustment_agent,
+)
+
+workflow.add_node(
+    "ranking",
+    ranking_agent,
 )
 
 workflow.add_node(
@@ -59,42 +87,85 @@ workflow.add_node(
     validation_agent,
 )
 
+workflow.add_node(
+    "report",
+    report_agent,
+)
+
+
+# ============================================================
+# ENTRY
+# ============================================================
 
 workflow.set_entry_point(
     "market_mapping"
 )
 
 
+# ============================================================
+# PIPELINE
+# ============================================================
+
 workflow.add_edge(
     "market_mapping",
     "company_ingestion",
 )
 
+# Margin is deterministic and only needs financial data.
 workflow.add_edge(
     "company_ingestion",
     "margin_analysis",
 )
 
+# Research/evidence begins after deterministic financial work.
 workflow.add_edge(
     "margin_analysis",
+    "evidence_retrieval",
+)
+
+workflow.add_edge(
+    "evidence_retrieval",
+    "ai_factory_exposure",
+)
+
+workflow.add_edge(
+    "ai_factory_exposure",
     "moat_analysis",
 )
 
 workflow.add_edge(
     "moat_analysis",
+    "growth_forecast",
+)
+
+workflow.add_edge(
+    "growth_forecast",
+    "risk_adjustment",
+)
+
+workflow.add_edge(
+    "risk_adjustment",
+    "ranking",
+)
+
+workflow.add_edge(
+    "ranking",
     "validator",
 )
 
-
-workflow.add_conditional_edges(
+workflow.add_edge(
     "validator",
-    route_after_validation,
-    {
-        "complete": END,
-        "retry_moat":
-            "moat_analysis",
-    },
+    "report",
 )
 
+workflow.add_edge(
+    "report",
+    END,
+)
+
+
+# ============================================================
+# COMPILE
+# ============================================================
 
 app_graph = workflow.compile()

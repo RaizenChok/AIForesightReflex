@@ -4,6 +4,19 @@
 def calculate_margin_score(
     operating_margin: float,
 ) -> int:
+    """
+    Project-defined Operating Margin Score.
+
+    > 40%  = 5
+    30-40% = 4
+    20-30% = 3
+    10-20% = 2
+    < 10%  = 1
+    """
+
+    operating_margin = float(
+        operating_margin
+    )
 
     if operating_margin > 40:
         return 5
@@ -25,19 +38,49 @@ def calculate_tafgs(
     margin_score: int,
     forecast_cagr: float,
 ) -> float:
-
     """
-    Project-defined formula:
+    Original project formula:
 
     TAFGS =
         (Moat Score × Operating Margin Score)
         × Forecast AI-Driven Growth
+
+    forecast_cagr is expressed as percentage points.
+
+    Example:
+        moat = 5
+        margin = 5
+        CAGR = 30
+
+        TAFGS = 750
     """
 
-    return (
-        moat_score
-        * margin_score
-        * forecast_cagr
+    return round(
+        float(moat_score)
+        * int(margin_score)
+        * float(forecast_cagr),
+        2,
+    )
+
+
+def normalize_risk_adjustment(
+    risk_adjustment: float,
+) -> float:
+    """
+    Prevent malformed model output from creating
+    unreasonable ranking multipliers.
+    """
+
+    value = float(
+        risk_adjustment
+    )
+
+    return max(
+        0.50,
+        min(
+            1.00,
+            value,
+        ),
     )
 
 
@@ -46,7 +89,14 @@ def apply_risk_adjustment(
     risk_adjustment: float,
 ) -> float:
 
-    return (
-        tafgs_score
-        * risk_adjustment
+    adjustment = (
+        normalize_risk_adjustment(
+            risk_adjustment
+        )
+    )
+
+    return round(
+        float(tafgs_score)
+        * adjustment,
+        2,
     )
