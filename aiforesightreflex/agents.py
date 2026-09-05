@@ -22,10 +22,12 @@ from .scoring.tafgs import (
     apply_risk_adjustment,
     calculate_margin_score,
     calculate_tafgs,
+    calculate_risk_adjustment,
     normalize_risk_adjustment,
 )
 
 from .services.financial_service import (
+    build_forecast_scenarios,
     get_company_financials,
 )
 
@@ -39,6 +41,7 @@ from .services.evidence_service import (
     collect_company_evidence,
     format_evidence_for_prompt,
 )
+from .services.eligibility_service import validate_public_company
 from aiforesightreflex import state
 # ============================================================
 # PROMPTS
@@ -157,6 +160,9 @@ AI Factory Role:
 Business description:
 {business_summary}
 
+Retrieved evidence:
+{evidence_context}
+
 Evaluate defensibility specifically within AI Factory
 infrastructure.
 
@@ -213,6 +219,9 @@ Estimated AI Factory revenue exposure:
 
 Current company revenue growth:
 {revenue_growth}%
+
+Historical financial trends:
+{financial_trends}
 
 Current earnings growth:
 {earnings_growth}%
@@ -874,6 +883,15 @@ async def company_ingestion_agent(
             ],
         }
 
+    eligible, eligibility_reason = validate_public_company({
+        "ticker": ticker,
+        "exchange": financials.get("exchange", ""),
+        "country": financials.get("country", ""),
+        "is_publicly_listed": bool(
+            financials.get("exchange") and financials.get("country")
+        ),
+    })
+
     # --------------------------------------------------------
     # CHECK BOOTSTRAP UNIVERSE FIRST
     # --------------------------------------------------------
@@ -972,6 +990,16 @@ async def company_ingestion_agent(
                 "",
             ),
 
+        "is_publicly_listed": eligible,
+
+        "eligibility_status": (
+            "eligible" if eligible else "ineligible"
+        ),
+
+        "eligibility_reason": (
+            eligibility_reason
+        ),
+
         "industry":
             financials.get(
                 "industry",
@@ -1010,6 +1038,12 @@ async def company_ingestion_agent(
                 "operating_margin",
                 0.0,
             ),
+
+        "historical_revenue": financials.get("historical_revenue", []),
+        "historical_operating_margin": financials.get("historical_operating_margin", []),
+        "historical_growth": financials.get("historical_growth", []),
+        "financial_trends": financials.get("financial_trends", {}),
+        "financial_model_version": financials.get("financial_model_version", ""),
 
         "revenue_growth":
             financials.get(
@@ -1076,6 +1110,7 @@ async def evidence_retrieval_agent(
                 ticker,
                 company_name,
                 role,
+                state.get("force_refresh", False),
             )
         )
 
@@ -1212,6 +1247,15 @@ async def ai_factory_exposure_agent(
         )
     )
 
+    reported_segment_revenue = data.get("reported_segment_revenue")
+    reconciliation = {
+        "status": "unavailable",
+        "reported_segment_revenue": reported_segment_revenue,
+        "estimated_exposure_percent": round(exposure, 2),
+    }
+    if reported_segment_revenue is not None:
+        reconciliation["status"] = "reported_segment_revenue_available"
+
     evidence = list(
         state.get(
             "evidence",
@@ -1251,6 +1295,8 @@ async def ai_factory_exposure_agent(
 
         "exposure_rationale":
             rationale,
+
+        "exposure_reconciliation": reconciliation,
 
         "evidence":
             evidence,
@@ -1328,6 +1374,10 @@ async def moat_analysis_agent(
         business_summary=state.get(
             "business_summary",
             "",
+        ),
+
+        evidence_context=format_evidence_for_prompt(
+            state.get("evidence", [])
         ),
     )
 
@@ -1435,6 +1485,11 @@ async def growth_forecast_agent(
             0,
         ),
 
+        financial_trends=state.get(
+            "financial_trends",
+            {},
+        ),
+
         operating_margin=state.get(
             "operating_margin",
             0,
@@ -1500,6 +1555,18 @@ async def growth_forecast_agent(
         for item in catalysts
     ]
 
+    scenarios = {
+        "base": round(forecast_cagr, 2),
+        "upside": round(min(forecast_cagr * 1.35, 150), 2),
+        "downside": round(max(forecast_cagr * 0.55, 0), 2),
+    }
+
+    scenarios = build_forecast_scenarios(
+        forecast_cagr,
+        state.get("historical_growth", []),
+        state.get("historical_operating_margin", []),
+    )
+
     return {
 
         "forecast_cagr":
@@ -1507,6 +1574,12 @@ async def growth_forecast_agent(
                 forecast_cagr,
                 2,
             ),
+
+        "base_growth_cagr": scenarios["base"],
+        "upside_growth_cagr": scenarios["upside"],
+        "downside_growth_cagr": scenarios["downside"],
+        "forecast_inputs": scenarios["inputs"],
+        "forecast_formula_version": scenarios["formula_version"],
 
         "growth_confidence":
             round(
@@ -1614,15 +1687,6 @@ async def risk_adjustment_agent(
     }:
         level = "Moderate"
 
-    adjustment = (
-        normalize_risk_adjustment(
-            data.get(
-                "risk_adjustment",
-                0.80,
-            )
-        )
-    )
-
     risk_factors = data.get(
         "risk_factors",
         [],
@@ -1643,6 +1707,14 @@ async def risk_adjustment_agent(
         for item in risk_factors
     ]
 
+    risk_discounts = {
+        "cyclicality": 0.05 if any("cyclic" in item.lower() for item in risk_factors) else 0.0,
+        "customer_concentration": 0.05 if any("customer" in item.lower() for item in risk_factors) else 0.0,
+        "execution": 0.05 if any("execution" in item.lower() for item in risk_factors) else 0.0,
+        "weak_evidence": round(max(0.0, 0.10 * (1 - float(state.get("exposure_confidence", 0)))), 2),
+    }
+    adjustment = calculate_risk_adjustment(risk_discounts)
+
     return {
 
         "risk_level":
@@ -1656,6 +1728,8 @@ async def risk_adjustment_agent(
 
         "risk_factors":
             risk_factors,
+
+        "risk_discounts": risk_discounts,
 
         "logs": [
     "[Risk Adjustment Agent] "
@@ -2120,8 +2194,24 @@ async def report_agent(
         "report":
             report,
 
+        "report_json": {
+            "ticker": state["company_ticker"],
+            "role": state.get("infrastructure_role", "Unknown"),
+            "scores": {
+                "tafgs": state.get("tafgs_score", 0),
+                "risk_adjusted_tafgs": state.get("risk_adjusted_tafgs_score", 0),
+            },
+            "scenarios": {
+                "base": state.get("base_growth_cagr", state.get("forecast_cagr", 0)),
+                "upside": state.get("upside_growth_cagr", 0),
+                "downside": state.get("downside_growth_cagr", 0),
+            },
+            "evidence": state.get("evidence", []),
+        },
+
         "logs": [
             "[Report Agent] "
             "Research summary generated."
         ],
     }
+    adjustment = calculate_risk_adjustment(risk_discounts)

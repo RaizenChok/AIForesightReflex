@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import date
 from typing import Any
 
 from .sec_service import get_sec_evidence
@@ -124,6 +125,11 @@ def _deduplicate(
         seen.add(
             key
         )
+
+        if not str(item.get("claim", "")).strip():
+            item["claim"] = excerpt.split(".")[0].strip()
+        if not str(item.get("source_date", "")).strip():
+            item["source_date"] = date.today().isoformat()
 
         unique.append(
             item

@@ -10,7 +10,7 @@ from aiforesightreflex.llm_config import (
 )
 
 
-async def test_model(
+async def exercise_model(
     name,
     model,
 ):
@@ -45,32 +45,32 @@ async def test_model(
 
 async def main():
 
-    await test_model(
+    await exercise_model(
         "Gemini",
         gemini_research,
     )
 
-    await test_model(
+    await exercise_model(
         "Groq",
         groq_qualitative,
     )
 
-    await test_model(
+    await exercise_model(
         "Mistral",
         mistral_rules,
     )
 
-    await test_model(
+    await exercise_model(
         "OpenAI Growth",
         openai_growth,
     )
 
-    await test_model(
+    await exercise_model(
         "OpenAI Ranking",
         openai_ranking,
     )
 
-    await test_model(
+    await exercise_model(
         "OpenAI Validator",
         openai_validator,
     )

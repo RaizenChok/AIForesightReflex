@@ -41,6 +41,17 @@ class AIForesightState(TypedDict):
     operating_income: NotRequired[float]
     operating_margin: NotRequired[float]
 
+    historical_revenue: NotRequired[list[dict[str, Any]]]
+    historical_operating_margin: NotRequired[list[dict[str, Any]]]
+    historical_growth: NotRequired[list[dict[str, Any]]]
+    financial_trends: NotRequired[dict[str, float]]
+    financial_model_version: NotRequired[str]
+
+    is_publicly_listed: NotRequired[bool]
+    eligibility_status: NotRequired[str]
+    eligibility_reason: NotRequired[str]
+    secondary_infrastructure_roles: NotRequired[list[str]]
+
     revenue_growth: NotRequired[float]
     earnings_growth: NotRequired[float]
 
@@ -60,10 +71,15 @@ class AIForesightState(TypedDict):
     # ========================================================
 
     forecast_cagr: NotRequired[float]
+    base_growth_cagr: NotRequired[float]
+    upside_growth_cagr: NotRequired[float]
+    downside_growth_cagr: NotRequired[float]
 
     growth_catalysts: NotRequired[list[str]]
 
     growth_confidence: NotRequired[float]
+    forecast_inputs: NotRequired[dict[str, Any]]
+    forecast_formula_version: NotRequired[str]
 
     # ========================================================
     # RISK
@@ -74,6 +90,7 @@ class AIForesightState(TypedDict):
     risk_adjustment: NotRequired[float]
 
     risk_factors: NotRequired[list[str]]
+    risk_discounts: NotRequired[dict[str, float]]
 
     # ========================================================
     # SCORING
@@ -102,12 +119,14 @@ class AIForesightState(TypedDict):
     ]
 
     source_count: NotRequired[int]
+    force_refresh: NotRequired[bool]
 
     # ========================================================
     # REPORT
     # ========================================================
 
     report: NotRequired[str]
+    report_json: NotRequired[dict[str, Any]]
 
     # ========================================================
     # UI LOGS
