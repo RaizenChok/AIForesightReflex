@@ -52,11 +52,60 @@ DATABASE_URL="postgresql://postgres.[project-ref]:[password]@[aws-0-ap-southeast
 
 **AI Providers**
 ```bash
-OPENAI_API_KEY="sk-..."
-MISTRAL_API_KEY="sk-ant-..."
-GOOGLE_API_KEY="AIza..."
-GROQ_API_KEY="gsk_..."
+# ==========================================
+# API KEYS
+# ==========================================
 
+OPENAI_API_KEY=
+GROQ_API_KEY=
+GOOGLE_API_KEY=
+TAVILY_API_KEY=
+OPENROUTER_API_KEY=
+
+# Optional
+MISTRAL_API_KEY=""
+
+# GitHub is NOT an LLM provider anymore.
+# Keep only if we later use GitHub API / Actions.
+GITHUB_TOKEN=
+
+# ============================================================
+# OLLAMA
+# ============================================================
+
+USE_OLLAMA=true
+
+OLLAMA_BASE_URL=http://localhost:11434/v1
+
+# ============================================================
+# OPENROUTER
+# ============================================================
+
+USE_OPENROUTER=true
+
+OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
+
+
+# ============================================================
+# DIRECT PROVIDER CONDITION
+# ============================================================
+
+USE_DIRECT_PROVIDERS=true
+
+# ============================================================
+# TOKEN SAVING
+# ============================================================
+
+# Keep validation deterministic unless explicitly enabled.
+ENABLE_LLM_VALIDATOR=false
+
+# ============================================================
+# TAVILY
+# ============================================================
+
+TAVILY_SEARCH_DEPTH=basic
+TAVILY_MAX_RESULTS=5
+TAVILY_CACHE_MINUTES=360
 
 # ==========================================
 # MODEL CONFIGURATION
@@ -72,9 +121,25 @@ GROQ_MODEL=openai/gpt-oss-120b
 MISTRAL_MODEL=mistral-large-latest
 
 # OpenAI
-OPENAI_GROWTH_MODEL=gpt-5
-OPENAI_RANKING_MODEL=gpt-5
-OPENAI_VALIDATOR_MODEL=gpt-5
+OPENAI_MODEL=gpt-5
+
+# Ollama
+OLLAMA_MODEL=gemma3:4b
+USE_OLLAMA=false
+
+# OpenRouter
+OPENROUTER_RESEARCH_MODEL=openrouter/free
+OPENROUTER_QUALITATIVE_MODEL=openrouter/free
+OPENROUTER_GROWTH_MODEL=openrouter/free
+OPENROUTER_VALIDATOR_MODEL=openrouter/free
+    
+
+# ==========================================
+# SEC CONFIGURATION
+# ==========================================
+
+SEC_USER_AGENT=AIForesight academic-research your.email@example.com
+SEC_MAX_FILINGS=2
 ```
 **4. Initialize and Migrate the Database**
 ```bash
