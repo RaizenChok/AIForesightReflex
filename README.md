@@ -23,6 +23,15 @@ $TAFGS = (\text{Moat Score} \times \text{Operating Margin Score}) \times \text{F
 
 ## Installation & Setup
 
+### Configuration
+
+AI Factory capex weights can be overridden with `AI_FACTORY_WEIGHT_*` variables
+from `.env`. The five configured values are normalized to a 100% total at
+runtime. Research results retain run IDs, source claims, historical financial
+series, scenario CAGR values, risk discounts, and Markdown/JSON report output.
+Companies enter the ranking only after successful validation and an eligible
+public-listing review. See `.env.example` for all supported settings.
+
 **1. Clone and Prepare the Environment**
 Ensure you have `uv` installed, then set up the project to bypass default library builds.
 ```bash
@@ -142,3 +151,4 @@ uv run reflex db migrate
 ```bash
 uv run reflex run
 ```
+

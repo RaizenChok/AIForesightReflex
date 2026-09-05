@@ -100,3 +100,15 @@ def apply_risk_adjustment(
         * adjustment,
         2,
     )
+
+
+def calculate_risk_adjustment(
+    discounts: dict[str, float],
+) -> float:
+    """Calculate a bounded multiplier from named risk discounts."""
+
+    total_discount = sum(
+        max(0.0, min(0.25, float(value or 0.0)))
+        for value in discounts.values()
+    )
+    return normalize_risk_adjustment(1.0 - min(total_discount, 0.50))

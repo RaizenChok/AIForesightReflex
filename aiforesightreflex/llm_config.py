@@ -572,13 +572,22 @@ gemini = (
     _build_gemini()
 )
 
+gemini_research = gemini
+
 groq = (
     _build_groq()
 )
 
+groq_qualitative = groq
+
 openai = (
     _build_openai()
 )
+
+openai_growth = openai
+openai_ranking = openai
+openai_validator = openai
+mistral_rules = None
 
 
 openrouter_research = (

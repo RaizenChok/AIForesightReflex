@@ -1,6 +1,8 @@
 # aiforesightreflex/aiforesightreflex.py
 
 from datetime import datetime, timezone
+import json
+import asyncio
 from typing import Any
 
 import reflex as rx
@@ -12,11 +14,20 @@ from sqlmodel import (
 from .graph import app_graph
 from .models import (
     CompanyResearch,
+    ForecastRevision,
+    ResearchAgentOutput,
     ResearchEvidence,
+    ResearchRun,
+    ResearchSnapshot,
 )  
 from .state import AIForesightState
 from .universe import AI_FACTORY_CANDIDATE_UNIVERSE
 from .services.bootstrap_service import bootstrap_company_universe
+from .services.market_service import get_segment_weight
+from .services.market_map_service import summarize_market_map
+
+
+_RESEARCH_TASKS: dict[int, asyncio.Task[Any]] = {}
 
 
 # ============================================================
@@ -25,6 +36,7 @@ from .services.bootstrap_service import bootstrap_company_universe
 
 def save_research_result(
     result: dict[str, Any],
+    research_run_id: int | None = None,
 ) -> None:
     """
     Insert or update a CompanyResearch record.
@@ -59,6 +71,9 @@ def save_research_result(
             existing = CompanyResearch(
                 ticker=ticker,
             )
+
+        if research_run_id is not None:
+            existing.research_run_id = research_run_id
             
 
         # ----------------------------------------------------
@@ -89,12 +104,43 @@ def save_research_result(
             or ""
         )
 
+        existing.is_publicly_listed = bool(
+            result.get("is_publicly_listed", existing.is_publicly_listed)
+        )
+        existing.eligibility_status = str(
+            result.get("eligibility_status", existing.eligibility_status)
+            or existing.eligibility_status
+        )
+        existing.eligibility_reason = str(
+            result.get("eligibility_reason", existing.eligibility_reason) or ""
+        )
+
         existing.primary_infrastructure_role = str(
             result.get(
                 "infrastructure_role",
                 existing.primary_infrastructure_role,
             )
             or existing.primary_infrastructure_role
+        )
+
+        secondary_roles = result.get(
+            "secondary_infrastructure_roles",
+            existing.secondary_infrastructure_roles,
+        )
+        existing.secondary_infrastructure_roles = (
+            " | ".join(str(item) for item in secondary_roles)
+            if isinstance(secondary_roles, list)
+            else str(secondary_roles or "")
+        )
+
+        existing.segment_weight = float(
+            result.get(
+                "segment_weight",
+                get_segment_weight(
+                    existing.primary_infrastructure_role
+                ),
+            )
+            or 0.0
         )
 
         # ----------------------------------------------------
@@ -128,6 +174,14 @@ def save_research_result(
             )
             or 0.0
         )
+
+        for field_name in (
+            "historical_revenue",
+            "historical_operating_margin",
+            "historical_growth",
+        ):
+            if field_name in result:
+                setattr(existing, field_name, json.dumps(result[field_name] or []))
 
         existing.operating_income = float(
             result.get(
@@ -184,6 +238,14 @@ def save_research_result(
             )
             or 0.0
         )
+
+        for field_name in (
+            "base_growth_cagr",
+            "upside_growth_cagr",
+            "downside_growth_cagr",
+        ):
+            if field_name in result:
+                setattr(existing, field_name, float(result[field_name] or 0.0))
 
         catalysts = result.get(
             "growth_catalysts"
@@ -255,6 +317,13 @@ def save_research_result(
         ):
             existing.risk_factors = risks
 
+        risk_discounts = result.get("risk_discounts", existing.risk_discounts)
+        existing.risk_discounts = (
+            json.dumps(risk_discounts)
+            if isinstance(risk_discounts, (dict, list))
+            else str(risk_discounts or "")
+        )
+
         # ----------------------------------------------------
         # FINAL SCORE
         # ----------------------------------------------------
@@ -318,29 +387,166 @@ def save_research_result(
                 2,
             )
 
+        existing.report_markdown = str(
+            result.get("report", existing.report_markdown) or ""
+        )
+        report_json = result.get("report_json")
+        if report_json is not None:
+            existing.report_json = (
+                json.dumps(report_json)
+                if isinstance(report_json, (dict, list))
+                else str(report_json)
+            )
+
         session.add(existing)
+        session.commit()
+
+
+def save_research_audit(
+    research_run_id: int,
+    ticker: str,
+    node_name: str,
+    node_state: dict[str, Any],
+) -> None:
+    """Persist an immutable node snapshot and its agent output."""
+
+    serialized = json.dumps(node_state, default=str)
+    with rx.session() as session:
+        session.add(ResearchSnapshot(
+            research_run_id=research_run_id,
+            ticker=ticker,
+            node_name=node_name,
+            state_json=serialized,
+        ))
+        session.add(ResearchAgentOutput(
+            research_run_id=research_run_id,
+            ticker=ticker,
+            agent_name=node_name,
+            output_json=serialized,
+        ))
+        session.commit()
+
+
+def save_cancellation_checkpoint(
+    research_run_id: int,
+    ticker: str,
+    state: dict[str, Any],
+) -> None:
+    """Persist the last merged state so a cancelled run can be resumed."""
+
+    save_research_audit(research_run_id, ticker, "cancellation_checkpoint", state)
+
+
+def load_last_snapshot_state(ticker: str) -> dict[str, Any]:
+    """Return the newest cancellation checkpoint for a ticker."""
+
+    with rx.session() as session:
+        snapshot = session.exec(
+            select(ResearchSnapshot)
+            .where(ResearchSnapshot.ticker == ticker.strip().upper())
+            .where(ResearchSnapshot.node_name == "cancellation_checkpoint")
+            .order_by(ResearchSnapshot.created_at.desc())
+        ).first()
+    if snapshot is None:
+        return {}
+    try:
+        state = json.loads(snapshot.state_json)
+    except json.JSONDecodeError:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_forecast_revision(
+    research_run_id: int,
+    ticker: str,
+    result: dict[str, Any],
+) -> None:
+    """Record this run's forecast and the previous latest forecast."""
+
+    with rx.session() as session:
+        previous = session.exec(
+            select(ForecastRevision)
+            .where(ForecastRevision.ticker == ticker)
+            .order_by(ForecastRevision.created_at.desc())
+        ).first()
+        session.add(ForecastRevision(
+            research_run_id=research_run_id,
+            ticker=ticker,
+            base_cagr=float(result.get("base_growth_cagr", result.get("forecast_cagr", 0)) or 0),
+            upside_cagr=float(result.get("upside_growth_cagr", 0) or 0),
+            downside_cagr=float(result.get("downside_growth_cagr", 0) or 0),
+            prior_base_cagr=previous.base_cagr if previous else None,
+            assumptions_json=json.dumps(result.get("forecast_inputs", {}), default=str),
+            formula_version=str(result.get("forecast_formula_version", "")),
+        ))
+        session.commit()
+
+
+def save_score_provenance(
+    ticker: str,
+    evidence_ids: list[int],
+    result: dict[str, Any] | None = None,
+) -> None:
+    """Link each derived score to the evidence rows used by the run."""
+
+    with rx.session() as session:
+        company = session.exec(
+            select(CompanyResearch).where(CompanyResearch.ticker == ticker)
+        ).first()
+        if company is None:
+            return
+        result = result or {}
+        references = result.get("score_evidence", {})
+        if not isinstance(references, dict):
+            references = {}
+        company.score_provenance = json.dumps({
+            "ai_factory_exposure": references.get("ai_factory_exposure", evidence_ids),
+            "moat_score": references.get("moat_score", evidence_ids),
+            "forecast_cagr": references.get("forecast_cagr", evidence_ids),
+            "risk_adjustment": references.get("risk_adjustment", evidence_ids),
+            "tafgs_score": references.get("tafgs_score", evidence_ids),
+        })
+        company.score_inputs = json.dumps(result.get("score_inputs", {
+            "ai_factory_exposure": result.get("ai_factory_exposure"),
+            "moat_score": result.get("moat_score"),
+            "forecast_cagr": result.get("forecast_cagr"),
+            "risk_adjustment": result.get("risk_adjustment"),
+        }), default=str)
+        company.score_formula_version = str(
+            result.get("score_formula_version", "tafgs-v1")
+        )
+        company.exposure_reconciliation = json.dumps(
+            result.get("exposure_reconciliation", {}),
+            default=str,
+        )
+        session.add(company)
         session.commit()
 
 
 def save_research_evidence(
     ticker: str,
     evidence: list[dict[str, Any]],
-) -> None:
+    research_run_id: int | None = None,
+) -> list[int]:
     """
-    Replace stored evidence for a company's latest research run.
+    Store evidence for a research run without destroying prior run history.
     """
 
     ticker = ticker.strip().upper()
 
     if not ticker:
-        return
+        return []
+
+    evidence_ids: list[int] = []
 
     with rx.session() as session:
-        session.exec(
-            delete(ResearchEvidence).where(
-                ResearchEvidence.ticker == ticker
+        if research_run_id is not None:
+            session.exec(
+                delete(ResearchEvidence).where(
+                    ResearchEvidence.ticker == ticker,
+                    ResearchEvidence.research_run_id == research_run_id,
+                )
             )
-        )
 
         for item in evidence:
 
@@ -353,6 +559,8 @@ def save_research_evidence(
             record = ResearchEvidence(
 
                 ticker=ticker,
+
+                research_run_id=research_run_id,
 
                 agent_name=str(
                     item.get(
@@ -389,6 +597,8 @@ def save_research_evidence(
                     )
                 ),
 
+                claim=str(item.get("claim", "")),
+
                 excerpt=str(
                     item.get(
                         "excerpt",
@@ -407,7 +617,40 @@ def save_research_evidence(
             session.add(
                 record
             )
+            session.flush()
+            if record.id is not None:
+                evidence_ids.append(int(record.id))
 
+        session.commit()
+    return evidence_ids
+
+
+def start_research_run(ticker: str) -> int:
+    """Create and return a durable run identifier before graph execution."""
+
+    with rx.session() as session:
+        run = ResearchRun(ticker=ticker.strip().upper())
+        session.add(run)
+        session.commit()
+        session.refresh(run)
+        return int(run.id)
+
+
+def finish_research_run(
+    research_run_id: int,
+    status: str,
+    error_message: str = "",
+) -> None:
+    """Mark a research run complete or failed."""
+
+    with rx.session() as session:
+        run = session.get(ResearchRun, research_run_id)
+        if run is None:
+            return
+        run.status = status
+        run.error_message = error_message
+        run.completed_at = datetime.now(timezone.utc)
+        session.add(run)
         session.commit()
 
 def recompute_ranks() -> None:
@@ -424,8 +667,8 @@ def recompute_ranks() -> None:
             )
             .where(
                 CompanyResearch
-                .primary_infrastructure_role
-                != "Not Eligible"
+                .research_status == "complete",
+                CompanyResearch.eligibility_status == "eligible",
             )
             .order_by(
                 CompanyResearch
@@ -475,6 +718,23 @@ class DashboardState(rx.State):
     # --------------------------------------------------------
 
     current_ticker: str = ""
+
+    selected_ticker: str = ""
+
+    selected_company: CompanyResearch | None = None
+
+    selected_evidence: list[ResearchEvidence] = []
+
+    market_map_summary: dict[str, Any] = {}
+
+    force_refresh: bool = False
+
+    cancel_requested: bool = False
+
+    failed_refresh_tickers: list[str] = []
+
+    active_run_id: int | None = None
+    resume_requested: bool = False
 
     # --------------------------------------------------------
     # EXECUTION
@@ -538,6 +798,34 @@ class DashboardState(rx.State):
             .upper()
         )
 
+    def set_selected_ticker(self, ticker: str) -> None:
+        self.selected_ticker = ticker.strip().upper()
+        with rx.session() as session:
+            self.selected_company = session.exec(
+                select(CompanyResearch).where(
+                    CompanyResearch.ticker == self.selected_ticker
+                )
+            ).first()
+            self.selected_evidence = session.exec(
+                select(ResearchEvidence).where(
+                    ResearchEvidence.ticker == self.selected_ticker
+                ).order_by(ResearchEvidence.created_at.desc())
+            ).all()
+
+    def toggle_force_refresh(self) -> None:
+        self.force_refresh = not self.force_refresh
+
+    def cancel_refresh(self) -> None:
+        self.cancel_requested = True
+        if self.active_run_id is not None:
+            task = _RESEARCH_TASKS.get(self.active_run_id)
+            if task is not None and not task.done():
+                task.cancel()
+
+    def resume_research(self):
+        self.resume_requested = True
+        return self.run_research()
+
 
     def initialize_dashboard(
         self,
@@ -552,6 +840,16 @@ class DashboardState(rx.State):
         )
 
         self.load_rankings()
+        with rx.session() as session:
+            companies = session.exec(select(CompanyResearch)).all()
+            self.market_map_summary = summarize_market_map([
+                {
+                    "primary_infrastructure_role": company.primary_infrastructure_role,
+                    "secondary_infrastructure_roles": company.secondary_infrastructure_roles,
+                    "ai_factory_exposure": company.ai_factory_exposure,
+                }
+                for company in companies
+            ])
 
         if inserted > 0:
 
@@ -559,6 +857,17 @@ class DashboardState(rx.State):
                 f"Initialized {inserted} "
                 "AI Factory candidate companies."
             ]
+
+    @rx.var
+    def market_map_text(self) -> str:
+        if not self.market_map_summary:
+            return "Market map pending."
+        return (
+            f"Segments covered: {sum(1 for count in self.market_map_summary.get('coverage', {}).values() if count > 0)} / "
+            f"{self.market_map_summary.get('segment_count', 0)}; "
+            f"weighted exposure: {self.market_map_summary.get('total_weighted_exposure', 0)}%; "
+            f"gaps: {', '.join(self.market_map_summary.get('supply_chain_gaps', [])) or 'none'}."
+        )
 
     # --------------------------------------------------------
     # LOAD TOP 20
@@ -577,9 +886,8 @@ class DashboardState(rx.State):
                     CompanyResearch
                 )
                 .where(
-                    CompanyResearch
-                    .primary_infrastructure_role
-                    != "Not Eligible"
+                    CompanyResearch.research_status == "complete",
+                    CompanyResearch.eligibility_status == "eligible",
                 )
                 .order_by(
                     CompanyResearch
@@ -635,13 +943,22 @@ class DashboardState(rx.State):
             f"Initiating research on {ticker}..."
         ]
 
+        research_run_id = start_research_run(ticker)
+
         yield
 
         initial_state: AIForesightState = {
             "company_ticker": ticker,
             "logs": [],
             "evidence": [],
+            "force_refresh": self.force_refresh,
         }
+
+        if self.resume_requested:
+            resumed = load_last_snapshot_state(ticker)
+            if resumed:
+                initial_state.update(resumed)
+            self.resume_requested = False
 
         # Important:
         # This must exist BEFORE streaming graph output.
@@ -649,6 +966,8 @@ class DashboardState(rx.State):
             "company_ticker": ticker,
         }
 
+        self.active_run_id = research_run_id
+        _RESEARCH_TASKS[research_run_id] = asyncio.current_task()
         try:
 
             async for output in (
@@ -667,6 +986,13 @@ class DashboardState(rx.State):
                         dict,
                     ):
                         continue
+
+                    save_research_audit(
+                        research_run_id,
+                        ticker,
+                        node_name,
+                        node_state,
+                    )
 
                     # Merge each agent's output into
                     # the accumulated research state.
@@ -699,16 +1025,26 @@ class DashboardState(rx.State):
             # ------------------------------------------------
 
             save_research_result(
-                final_state
+                final_state,
+                research_run_id,
             )
 
-            save_research_evidence(
+            evidence_ids = save_research_evidence(
             ticker,
             final_state.get(
               "evidence",
              [],
             ),
+            research_run_id,
         )
+
+            save_forecast_revision(research_run_id, ticker, final_state)
+            save_score_provenance(ticker, evidence_ids, final_state)
+
+            finish_research_run(
+                research_run_id,
+                "completed",
+            )
 
             recompute_ranks()
 
@@ -718,7 +1054,18 @@ class DashboardState(rx.State):
                 f"✓ {ticker} research updated."
             )
 
+        except asyncio.CancelledError:
+            save_cancellation_checkpoint(research_run_id, ticker, final_state)
+            finish_research_run(research_run_id, "cancelled", "Cancelled by user.")
+            self.logs.append("Research cancelled; completed audit records were retained.")
+
         except Exception as exc:
+
+            finish_research_run(
+                research_run_id,
+                "failed",
+                f"{type(exc).__name__}: {exc}",
+            )
 
             self.logs.append(
                 "[ERROR] Research failed: "
@@ -729,6 +1076,8 @@ class DashboardState(rx.State):
         finally:
 
             self.is_processing = False
+            _RESEARCH_TASKS.pop(research_run_id, None)
+            self.active_run_id = None
 
             yield
 
@@ -757,6 +1106,8 @@ class DashboardState(rx.State):
         )
 
         self.refresh_progress = 0
+        self.cancel_requested = False
+        self.failed_refresh_tickers = []
 
         self.logs = [
             "Starting AI Factory universe "
@@ -769,9 +1120,15 @@ class DashboardState(rx.State):
             AI_FACTORY_CANDIDATE_UNIVERSE
         ):
 
+            if self.cancel_requested:
+                self.logs.append("Refresh cancelled; completed results were retained.")
+                break
+
             ticker = candidate[
                 "ticker"
             ]
+
+            research_run_id = start_research_run(ticker)
 
             self.logs.append(
                 f"Researching {ticker}..."
@@ -783,41 +1140,90 @@ class DashboardState(rx.State):
                 "company_ticker": ticker,
                 "logs": [],
                 "evidence": [],
+                "force_refresh": self.force_refresh,
             }
 
             try:
 
-                final_state = await app_graph.ainvoke(
-                    initial_state
-                )
+                self.active_run_id = research_run_id
+                _RESEARCH_TASKS[research_run_id] = asyncio.current_task()
+                final_state: dict[str, Any] = {"company_ticker": ticker}
+                async for output in app_graph.astream(initial_state):
+                    for node_name, node_state in output.items():
+                        if not isinstance(node_state, dict):
+                            continue
+                        save_research_audit(
+                            research_run_id,
+                            ticker,
+                            node_name,
+                            node_state,
+                        )
+                        final_state.update(node_state)
 
                 final_state[
                     "company_ticker"
                 ] = ticker
 
-                save_research_result(
-                    final_state
+                save_research_audit(
+                    research_run_id,
+                    ticker,
+                    "refresh_final",
+                    final_state,
                 )
 
-                save_research_evidence(
+                save_research_result(
+                    final_state,
+                    research_run_id,
+                )
+
+                evidence_ids = save_research_evidence(
                 ticker,
                 final_state.get(
                 "evidence",
         [],
     ),
+                research_run_id,
 )
+
+                save_forecast_revision(research_run_id, ticker, final_state)
+                save_score_provenance(ticker, evidence_ids, final_state)
+
+                finish_research_run(research_run_id, "completed")
 
                 self.logs.append(
                     f"✓ {ticker} research updated."
                 )
 
+            except asyncio.CancelledError:
+                save_cancellation_checkpoint(research_run_id, ticker, final_state)
+                finish_research_run(
+                    research_run_id,
+                    "cancelled",
+                    "Cancelled by user.",
+                )
+                self.logs.append(
+                    f"Research cancelled for {ticker}; retained completed results."
+                )
+                break
+
             except Exception as exc:
+
+                finish_research_run(
+                    research_run_id,
+                    "failed",
+                    f"{type(exc).__name__}: {exc}",
+                )
+                self.failed_refresh_tickers.append(ticker)
 
                 self.logs.append(
                     f"✗ {ticker} failed: "
                     f"{type(exc).__name__}: "
                     f"{exc}"
                 )
+
+            finally:
+                _RESEARCH_TASKS.pop(research_run_id, None)
+                self.active_run_id = None
 
             # ----------------------------------------------------
             # UPDATE PROGRESS
@@ -838,9 +1244,19 @@ class DashboardState(rx.State):
             "AI Factory universe refresh complete."
         )
 
+        recompute_ranks()
+
         self.is_reinitializing = False
 
         yield
+
+    async def retry_failed_refresh(self):
+        failed = list(self.failed_refresh_tickers)
+        self.failed_refresh_tickers = []
+        for ticker in failed:
+            self.current_ticker = ticker
+            async for _ in self.run_research():
+                yield
 
 
 # ============================================================
@@ -883,11 +1299,71 @@ def research_controls() -> rx.Component:
             color_scheme="blue",
         ),
 
+        rx.checkbox(
+            "Force refresh evidence",
+            checked=DashboardState.force_refresh,
+            on_change=lambda _: DashboardState.toggle_force_refresh,
+        ),
+
         width="100%",
 
         justify="center",
 
         align="center",
+    )
+
+
+def company_detail() -> rx.Component:
+    return rx.cond(
+        DashboardState.selected_company,
+        rx.box(
+            rx.heading("Company Profile", size="5"),
+            rx.text(
+                DashboardState.selected_company.company_name,
+                " (",
+                DashboardState.selected_company.ticker,
+                ")",
+            ),
+            rx.text(
+                "Role: ", DashboardState.selected_company.primary_infrastructure_role,
+                " | Exchange: ", DashboardState.selected_company.exchange,
+                " | Country: ", DashboardState.selected_company.country,
+            ),
+            rx.text(
+                "TAFGS: ", DashboardState.selected_company.tafgs_score,
+                " | Risk-adjusted: ", DashboardState.selected_company.risk_adjusted_tafgs_score,
+            ),
+            rx.text(
+                "Scenarios: base ", DashboardState.selected_company.base_growth_cagr,
+                "%, upside ", DashboardState.selected_company.upside_growth_cagr,
+                "%, downside ", DashboardState.selected_company.downside_growth_cagr, "%",
+            ),
+            rx.text("Risk discounts: ", DashboardState.selected_company.risk_discounts),
+            rx.heading("Evidence", size="4", margin_top="3"),
+            rx.foreach(
+                DashboardState.selected_evidence,
+                lambda evidence: rx.box(
+                    rx.text(evidence.claim),
+                    rx.text(evidence.excerpt),
+                    rx.link(
+                        rx.cond(
+                            evidence.source_title,
+                            evidence.source_title,
+                            evidence.source_url,
+                        ),
+                        href=evidence.source_url,
+                    ),
+                    rx.text("Freshness: ", evidence.source_date),
+                    padding="2",
+                ),
+            ),
+            rx.heading("Research Report", size="4", margin_top="3"),
+            rx.markdown(DashboardState.selected_company.report_markdown),
+            width="100%",
+            padding="4",
+            border="1px solid #d1d5db",
+        ),
+        rx.box(),
     )
 
 
@@ -966,6 +1442,20 @@ def refresh_status() -> rx.Component:
                 DashboardState
                 .refresh_total,
                 " companies",
+            ),
+
+            rx.button(
+                "Cancel refresh",
+                on_click=DashboardState.cancel_refresh,
+            ),
+
+            rx.cond(
+                DashboardState.failed_refresh_tickers.length() > 0,
+                rx.button(
+                    "Retry failed",
+                    on_click=DashboardState.retry_failed_refresh,
+                ),
+                rx.box(),
             ),
 
             width="100%",
@@ -1091,7 +1581,6 @@ def ranking_table() -> rx.Component:
 
                     lambda company, index:
                         rx.table.row(
-
                             # -----------------------------
                             # RANK
                             # -----------------------------
@@ -1237,6 +1726,8 @@ def ranking_table() -> rx.Component:
                                  .risk_adjusted_tafgs_score
                                  )
                             ),
+
+                               on_click=DashboardState.set_selected_ticker(company.ticker),
                         ),
                 )
             ),
@@ -1306,6 +1797,10 @@ def index() -> rx.Component:
             # ------------------------------------------------
 
             ranking_table(),
+
+            rx.text(DashboardState.market_map_text),
+
+            company_detail(),
 
             spacing="4",
 
